@@ -266,6 +266,16 @@ class HostSpendBudgetTests(unittest.TestCase):
         self.assertEqual(len(self.recorder.calls), 1)
         self.assertEqual(self.total(host), 99 * U)
 
+    def test_a_budget_refusal_is_a_policy_refusal_for_a2a(self):
+        # Roadmap #14: A2A answers a policy refusal with a `rejected` task, not a 500. The over-budget
+        # payment must be classed that way -- it is the pilot's main refusal.
+        from portmark.a2a import _is_policy_refusal
+        from portmark.host import decision_refused
+        _, outcome = self.run_payments([_pay(99), _pay(99)])
+        self.assertIsInstance(outcome, SecurityError)
+        self.assertTrue(decision_refused(outcome))
+        self.assertTrue(_is_policy_refusal(outcome))
+
     def test_a_split_payment_is_refused_across_permits(self):
         # Per-permit limits already existed (max_tool_calls); the budget spans permits of one signer.
         host, first = self.run_payments([_pay(99)])

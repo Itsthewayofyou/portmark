@@ -19,10 +19,13 @@ from urllib.parse import urlsplit
 
 from . import _run_progress
 from .json_guard import StrictJSONError, strict_json_loads
-from .a2a_types import A2ARequestError, error_response, make_agent_card, parse_jsonrpc_request, success_response, task_from_run_result
-from .host import AgentHost, failed_after_admission
+from .a2a_types import (
+    A2ARequestError, error_response, make_agent_card, parse_jsonrpc_request, refused_task, success_response,
+    task_from_run_result,
+)
+from .host import AgentHost, decision_refused, failed_after_admission
 from .models import AgentEnvelope, AgentManifest, AgentState, AttestationEvidence, Permit, ResourceBudget, ToolGrant
-from .security import SecurityError, normalize_output_projection, validate_constraints
+from .security import SecurityError, TaskCancelledError, normalize_output_projection, validate_constraints
 from .official_a2a import make_sdk_agent_card, validate_sdk_message_send_params
 from ._clock import ClockRollbackError
 from .checkpoint_crypto import CheckpointCryptoError
@@ -36,6 +39,16 @@ _SERVER_SECURITY_ERRORS = (FloorError, CheckpointCryptoError, ClockRollbackError
 # The remote witness is down (EV-013 owner decision F1 refuses the save): nothing was committed, and the
 # same request can go through once the witness is back.
 WITNESS_RETRY_AFTER_SECONDS = 5
+
+
+def _is_policy_refusal(error: BaseException) -> bool:
+    """Roadmap #14: the host refused a well-formed provider decision -- Portmark working, not failing.
+
+    WHERE (the host tagged it while checking or acting on a well-formed decision) AND WHAT (a SecurityError
+    that is not the host's own machinery, and not a cancel). A store error, a tool crash (ToolExecutionError),
+    or the host's floors, keyring or clock in the same place stay a server failure (500)."""
+    return (decision_refused(error) and isinstance(error, SecurityError)
+            and not isinstance(error, (*_SERVER_SECURITY_ERRORS, TaskCancelledError)))
 
 
 logger = logging.getLogger(__name__)
@@ -640,6 +653,7 @@ class A2ARouter:
     def dispatch_post(self, body: bytes) -> HttpResponse:
         """Parse an admitted submission and run it. Called inside admit_post."""
         request_id: str | int | None = None
+        envelope: AgentEnvelope | None = None
         try:
             try:
                 payload = strict_json_loads(body, max_bytes=MAX_REQUEST_BYTES)
@@ -665,6 +679,13 @@ class A2ARouter:
             return self.response(503, error_response(request_id, -32003, "service temporarily unavailable"),
                                  {"Retry-After": str(WITNESS_RETRY_AFTER_SECONDS)})
         except Exception as error:
+            if envelope is not None and _is_policy_refusal(error):
+                # The run was admitted and the host closed it durably as `failed` with `decision.refused`
+                # in its audit chain. The answer is that task, in A2A state `rejected` -- not a server error.
+                self.host.metrics.increment_refusal("decision_refused")
+                # %r, not %s: the task id is the client's string, and repr escapes a newline that would forge a log line.
+                logger.info("A2A task %r rejected: the host refused the provider's decision", envelope.state.task_id)
+                return self.response(200, success_response(request_id, refused_task(envelope.state.task_id)))
             # The body stays generic either way: never the exception's type, message, or trace.
             self.host.metrics.increment_refusal("internal")
             logger.exception("A2A message submission failed")

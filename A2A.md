@@ -163,10 +163,20 @@ The HTTP status says who caused a failed submission; the body is the same generi
 
 - **400**: the request was refused at admission (a bad signature, a bad permit, a replay, a refused
   grant), or its permit expired during the run.
-- **500**: a server failure: anything that goes wrong after the request was admitted (the configured
-  provider's answer or decision, or acting on it), a bug, a storage fault, the host's own rollback floor
-  or checkpoint keyring, its clock, or a tool failure. Where a failure happens decides this, not the
-  error's type: a malformed provider answer is refused as unsafe, but it is not the client's doing.
+- **200 with a `rejected` task**: the request was admitted, the provider proposed a well-formed action,
+  and the host's policy refused it (a tool the permit does not grant, arguments outside the grant, a
+  spend budget that would be exceeded). This is Portmark working, not failing. The task is closed and
+  audited (`decision.refused`); the body is the task with `status.state` `rejected`, `portmark_status`
+  `failed` and result `{"error": "decision refused"}`, never the refused arguments. The envelope is spent:
+  sending it again is a replay (400). Metric reason: `decision_refused`.
+- **500**: a server failure: anything else that goes wrong after the request was admitted (the configured
+  provider's answer, a malformed decision), a bug, a storage fault, the host's own rollback floor or
+  checkpoint keyring, its clock, or a tool failure the run could not settle. Where a failure happens
+  decides this, not only the error's type: a malformed provider answer is refused as unsafe, but it is
+  not the client's doing.
+
+Most tool failures reach neither: a tool that fails while it runs ends the run as a normal task in state
+`failed` (HTTP 200), with `tool.failed` in its audit chain.
 - **503** with `Retry-After`: the remote witness (EV-013) could not be reached. The save was refused and
   nothing was committed, so the same request can be sent again once the witness is back.
 

@@ -83,6 +83,22 @@ def failed_after_admission(error: BaseException) -> bool:
     return getattr(error, _FAILED_AFTER_ADMISSION, False) is True
 
 
+_DECISION_REFUSED = "portmark_decision_refused"
+
+
+def mark_decision_refused(error: BaseException) -> None:
+    """Tag an error raised while the host checked or acted on a WELL-FORMED provider decision (roadmap #14).
+
+    It says only WHERE the error came from. Whether it is a policy refusal or a server fault (a store error,
+    a tool crash, the host's own floors or clock) is still decided by its type, at the caller: see
+    `a2a._is_policy_refusal`. A malformed decision is never tagged: that is the provider's fault."""
+    setattr(error, _DECISION_REFUSED, True)
+
+
+def decision_refused(error: BaseException) -> bool:
+    return getattr(error, _DECISION_REFUSED, False) is True
+
+
 def _authority_ceiling_json(effective: Permit, manifest: AgentManifest) -> str:
     """U7: the authority a migrated task arrived with, recorded once when the destination admits it.
 
@@ -772,6 +788,7 @@ class AgentHost:
             self.metrics.increment("provider.decisions")
             tool_calls_before = state.tool_calls
             cancelled, finished, migration = False, False, None
+            wellformed = False  # set once the decision's shape is checked: later errors are the host's checks
             try:
                 # Batch 2: re-read the cancellation AFTER the provider answers and BEFORE any of its
                 # decision acts. A provider call is the longest wait in a step (a remote model takes
@@ -788,6 +805,7 @@ class AgentHost:
                     # at `running`, the very class PM-004 closes. Round 2: check the SHAPE before reading
                     # it anywhere, so a malformed field cannot escape by a later side door instead.
                     decision = _require_wellformed_decision(decision)
+                    wellformed = True
                     active_policy, effective = self._recheck_reloaded_policy(envelope, active_policy, effective, state, audit)
                     audit.append("provider.proposed", {"kind": decision.kind, "tool": decision.tool})
                     finished, migration = self._apply_decision(decision, state, effective, audit, envelope, active_policy, admission_generation)
@@ -825,6 +843,8 @@ class AgentHost:
                 if not expired:
                     # An expired permit is the request's own authority running out: it stays a refusal.
                     mark_failed_after_admission(error)
+                    if wellformed:
+                        mark_decision_refused(error)
                 raise
             if cancelled:
                 return self._close_cancelled(envelope, effective, state, audit, persisted_events)

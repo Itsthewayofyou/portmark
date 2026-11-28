@@ -4,6 +4,18 @@ All notable changes to Portmark are recorded here. Versions follow [semantic ver
 
 ## Unreleased
 
+### Changed
+
+- **A policy refusal after admission is a rejected task, not a server error.** When the host refuses a
+  well-formed provider decision (a tool the permit does not grant, arguments outside the grant's
+  constraints, a spend budget that would be exceeded), A2A now answers HTTP 200 with the task in state
+  `rejected`, `portmark_status` `failed` and result `{"error": "decision refused"}`. It was a generic HTTP
+  500, the same as a crash, so a client could not tell "Portmark said no" from "Portmark broke". The run
+  is closed and audited as before (`decision.refused`), the envelope stays single-use, and the refused
+  arguments never appear in the response. A malformed provider decision, a store fault, a tool crash and
+  the host's own floors, keyring and clock are unchanged. New refusal metric reason: `decision_refused`.
+  **Migration:** a client that treated HTTP 500 as "refused" must read the task state instead.
+
 ## 0.12.0 — 2026-11-18
 
 **Spend control and finer grants.** Hosts can now cap what agents spend across tasks and permits, and
