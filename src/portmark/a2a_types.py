@@ -137,6 +137,24 @@ def task_from_run_result(result: Any) -> dict[str, Any]:
     }
 
 
+REFUSED_DECISION_RESULT = {"error": "decision refused"}
+
+
+def refused_task(task_id: str) -> dict[str, Any]:
+    """The A2A task for a run the host closed because it refused the provider's decision (roadmap #14).
+
+    A2A state `rejected`; the Portmark status is the checkpoint's own (`failed`), and the result is the same
+    generic reason the checkpoint records. Never the decision, its arguments, or the refusal message: those
+    can quote what the model proposed."""
+    artifact = {"task_id": task_id, "status": "failed", "result": dict(REFUSED_DECISION_RESULT)}
+    return {
+        "id": task_id,
+        "status": {"state": "rejected"},
+        "artifacts": (artifact,),
+        "metadata": {"portmark_status": "failed"},
+    }
+
+
 def success_response(request_id: str | int | None, result: dict[str, Any]) -> dict[str, Any]:
     return {"jsonrpc": JSONRPC_VERSION, "id": request_id, "result": result}
 

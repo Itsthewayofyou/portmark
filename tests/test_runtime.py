@@ -8402,20 +8402,36 @@ class RuntimeTests(unittest.TestCase):
             host = make_host(store=store, allow_ephemeral_signing_key=True)
             host.providers["upstream"] = GenericHttpProvider(url, allow_local_endpoint=True)
             host.providers["bad-shape"] = FixedProvider(object())
-            host.providers["ungranted"] = FixedProvider(ProviderDecision("tool", "not.granted", {}))
+            host.providers["granted"] = FixedProvider(ProviderDecision("tool", "catalog.search", {"query": "x"}))
             app = make_asgi_app(host, A2AAuthConfig("secret"))
+            # Roadmap #14 controls: a fault while the host acts on a WELL-FORMED decision is still a server
+            # failure -- a non-security error (a store outage), and the host's own clock (a SecurityError
+            # subclass in _SERVER_SECURITY_ERRORS). Only a policy refusal there becomes a rejected task.
+            from portmark._clock import ClockRollbackError
+
+            def after_the_decision(error):
+                # Fires at the first check _apply_decision makes, after the shape check -- not at admission.
+                def check(_permit, where):
+                    if where == "after the provider decision":
+                        raise error
+                return patch("portmark.host.require_unexpired", side_effect=check)
+
+            store_down = after_the_decision(RuntimeError("store unavailable"))
+            clock_back = after_the_decision(ClockRollbackError("clock moved back"))
             cases = [
                 ("the provider's answer is malformed JSON", "upstream", None, 500),
                 ("an in-process provider returns a malformed decision", "bad-shape", None, 500),
-                ("the provider proposes a tool the permit does not grant", "ungranted", None, 500),
-                ("the permit expires during the run", "deterministic", PermitExpiredError("permit expired"), 400),
+                ("a store fault while acting on a well-formed decision", "granted", store_down, 500),
+                ("the host clock fails while acting on a well-formed decision", "granted", clock_back, 500),
+                ("the permit expires during the run", "deterministic",
+                 patch("portmark.host.require_unexpired", side_effect=PermitExpiredError("permit expired")), 400),
             ]
-            for label, provider, expire, expected in cases:
+            for label, provider, fault, expected in cases:
                 with self.subTest(label):
                     envelope = make_demo_envelope(host, f"after admission: {label}", provider)
                     body = self._a2a_request_body(host, label, envelope=envelope)
                     headers = {"Content-Type": "application/json", "Content-Length": str(len(body)), "Authorization": "Bearer secret"}
-                    patched = patch("portmark.host.require_unexpired", side_effect=expire) if expire else contextlib.nullcontext()
+                    patched = fault if fault is not None else contextlib.nullcontext()
                     with patched, patch("portmark.a2a.logger.exception"):
                         status, _, payload = self._asgi_call(app, "POST", "/message:send", headers, body)
                     self.assertEqual(status, expected)
@@ -8423,6 +8439,48 @@ class RuntimeTests(unittest.TestCase):
                     self.assertNotIn(upstream_secret, payload)
                     checkpoint = store.load_checkpoint(envelope.state.task_id)
                     self.assertEqual(checkpoint["status"], "failed")  # admitted, then closed durably -- never `running`
+
+    def test_a2a_a_policy_refusal_after_admission_is_a_rejected_task_not_a_server_error(self):
+        # Roadmap #14: the host refusing a WELL-FORMED proposal is Portmark doing its job, not a server
+        # failure. It is not the client's fault either (PR #113), so not a 400: the answer is the task,
+        # closed, in A2A state `rejected`, with the same generic reason the checkpoint records.
+        sentinel = "REFUSED-ARG-SENTINEL-41c"
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteRuntimeStore(Path(directory) / "runtime.sqlite")
+            host = make_host(store=store, allow_ephemeral_signing_key=True)
+            host.providers["ungranted"] = FixedProvider(ProviderDecision("tool", "not.granted", {"q": sentinel}))
+            host.providers["over-limit"] = FixedProvider(
+                ProviderDecision("tool", "catalog.search", {"query": sentinel, "limit": 10}))
+            app = make_asgi_app(host, A2AAuthConfig("secret"))
+            cases = [
+                ("the provider proposes a tool the permit does not grant", "ungranted"),
+                ("the provider proposes a granted tool outside its constraints", "over-limit"),
+            ]
+            for label, provider in cases:
+                with self.subTest(label):
+                    envelope = make_demo_envelope(host, f"refused: {label}", provider)
+                    body = self._a2a_request_body(host, label, envelope=envelope)
+                    headers = {"Content-Type": "application/json", "Content-Length": str(len(body)), "Authorization": "Bearer secret"}
+                    with patch("portmark.a2a.logger.exception") as logged_as_failure:
+                        status, _, payload = self._asgi_call(app, "POST", "/message:send", headers, body)
+                    self.assertEqual(status, 200)
+                    self.assertFalse(logged_as_failure.called)  # a refusal is not logged as a server failure
+                    self.assertNotIn(sentinel.encode(), payload)  # the refused arguments never echo back
+                    decoded = json.loads(payload)
+                    self.assertNotIn("error", decoded)
+                    task = decoded["result"]
+                    self.assertEqual(task["id"], envelope.state.task_id)
+                    self.assertEqual(task["status"], {"state": "rejected"})
+                    self.assertEqual(task["metadata"], {"portmark_status": "failed"})
+                    self.assertEqual(task["artifacts"][0]["result"], {"error": "decision refused"})
+                    checkpoint = store.load_checkpoint(envelope.state.task_id)
+                    self.assertEqual(checkpoint["status"], "failed")
+                    # Still single-use: sending the same envelope again is a replay, refused at admission.
+                    with patch("portmark.a2a.logger.exception"):
+                        status, _, payload = self._asgi_call(app, "POST", "/message:send", headers, body)
+                    self.assertEqual(status, 400)
+            metrics = host.metrics.prometheus_text()
+            self.assertIn('portmark_refusals_total{reason="decision_refused"} 2', metrics)
 
     def test_a2a_requires_bearer_auth_before_envelope_parsing(self):
         host = make_host()
