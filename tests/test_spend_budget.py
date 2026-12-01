@@ -568,5 +568,79 @@ class HostAmountApprovalTests(unittest.TestCase):
         self.assertEqual(len(self.recorder.calls), 1)
 
 
+class A2AApprovalRoundTripTests(unittest.TestCase):
+    """APPROVAL_ROUND_TRIP.md PR-A: an A2A client finishes an approval with only the A2A answer and its own
+    envelope. Over A2A the host never touches the client's envelope object, so everything the resume needs
+    (the checkpoint generation above all) must come back in the answer."""
+
+    # Borrow the fixture, not the tests: subclassing would run every HostAmountApprovalTests test twice.
+    setUp = HostAmountApprovalTests.setUp
+    write_policy = HostAmountApprovalTests.write_policy
+    total = HostAmountApprovalTests.total
+
+    def app_host(self, payment: dict):
+        tools = ToolRegistry()
+        tools.register(PAY, self.recorder)
+        with portmark_env():
+            host = make_host(
+                host_id=HOST, signer=host_signer(), policy_path=str(self.policy_path),
+                store=self.store, tools=tools, providers={"p": _PayOnce(payment)},
+            )
+        from portmark.a2a import A2AAuthConfig, make_asgi_app
+        return host, make_asgi_app(host, A2AAuthConfig("secret"))
+
+    @staticmethod
+    def post(app, envelope: AgentEnvelope) -> tuple[int, dict]:
+        import asyncio
+
+        body = json.dumps({"jsonrpc": "2.0", "id": "r1", "method": "message/send", "params": {
+            "message": {"messageId": "m1", "role": "user", "parts": [{"kind": "text", "text": "buy"}]},
+            "metadata": {"portmark_envelope": asdict(envelope)}}}).encode()
+        scope = {"type": "http", "method": "POST", "path": "/message:send", "client": ("203.0.113.9", 5555),
+                 "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
+                             (b"authorization", b"Bearer secret")]}
+        sent: list[dict] = []
+
+        async def receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        asyncio.run(app(scope, receive, send))
+        status = next(message["status"] for message in sent if message["type"] == "http.response.start")
+        return status, json.loads(b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body"))
+
+    def test_a_client_finishes_an_approval_from_the_a2a_answer_alone(self):
+        host, app = self.app_host(_pay(60))
+        envelope = HostSpendBudgetTests.envelope(host)
+        status, first = self.post(app, envelope)
+        self.assertEqual(status, 200)
+        task = first["result"]
+        self.assertEqual(task["status"], {"state": "input-required"})
+        artifact = task["artifacts"][0]
+        request = artifact["result"]
+        self.assertIs(request["approval_required"], True)
+        self.assertNotIn("arguments", request)  # still only the hash: the arguments stay on the host
+        self.assertEqual(envelope.state.checkpoint_generation, 0)  # the client's own envelope is untouched
+        generation = artifact["checkpoint_generation"]
+        self.assertEqual(generation, self.store.load_checkpoint(envelope.state.task_id)["checkpoint_generation"])
+
+        # The approver signs the payment it was shown; its hash is the one the answer carries.
+        token = self.authority.issue(
+            request["tool"], envelope.permit.subject, envelope.permit.audience, envelope.state.task_id,
+            envelope.permit.nonce, _pay(60), request["policy_hash"], trusted_now() + 60, checkpoint_generation=generation,
+        )
+        self.assertEqual(token.arguments_hash, request["arguments_hash"])
+        envelope.state.checkpoint_generation = generation
+        envelope.state.memory["approvals"] = {request["tool"]: asdict(token)}
+        status, second = self.post(app, host.signer.seal(envelope))
+        self.assertEqual(status, 200)
+        self.assertEqual(second["result"]["status"], {"state": "completed"})
+        self.assertNotIn("checkpoint_generation", second["result"]["artifacts"][0])  # only a paused task needs it
+        self.assertEqual(self.recorder.calls, [_pay(60)])
+        self.assertEqual(self.total(host), 60 * U)
+
+
 if __name__ == "__main__":
     unittest.main()

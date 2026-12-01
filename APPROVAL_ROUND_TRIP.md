@@ -1,6 +1,7 @@
 # Approval round trip — design
 
-**Status: PROPOSED (2026-11-30). Not built. Needs the owner's go before any code.**
+**Status: ACCEPTED (2026-11-30) with the three recommended owner decisions below. PR-A built; PR-B and
+PR-C not started.**
 
 ## Problem
 
@@ -59,7 +60,9 @@ later need (listing all open requests across tasks, an approval UI) outgrows a p
 For a paused task the answer becomes:
 
 - `status.state` = `input-required`.
-- Artifact `result` adds `approval_request_id` and `checkpoint_generation`. It keeps today's fields.
+- The artifact adds `checkpoint_generation` beside `result` (PR-A, built). It belongs to the task, not
+  to the approval: an agent that asks for input needs it to resume too.
+- `result` adds `approval_request_id` (PR-B). It keeps today's fields.
 - Still no arguments.
 
 ### D3. Resume replays the recorded call, not a new proposal (closes G3)
