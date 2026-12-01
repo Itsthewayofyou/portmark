@@ -67,6 +67,27 @@ Clients submit work to the card `url`, currently `/message:send`, using JSON-RPC
 
 The signed envelope remains the security boundary. The A2A message fields provide protocol interoperability, while the host still verifies the envelope signature, issuer, audience, expiry, nonce, grants, budgets, and audit chain before execution.
 
+### A paused task: `input-required`
+
+A task that waits for the client (a tool call that needs a signed approval, or an agent that asks for
+input) comes back as HTTP 200 with `status.state` `input-required` and `portmark_status`
+`awaiting_input`. Its artifact carries `checkpoint_generation`. For an approval, `result` holds
+`approval_required`, `tool`, `impact`, `arguments_hash`, `policy_version`, `policy_hash` and, for an
+amount rule, `approval_reason` `amount`. The arguments themselves are not sent: they stay on the host.
+
+To resume, send the SAME task again in a new envelope, signed by the same issuer:
+
+1. Set `state.checkpoint_generation` to the answer's `checkpoint_generation`. The host compares it with
+   the stored checkpoint and refuses a stale one (HTTP 400).
+2. For an approval, put the signed `ApprovalToken` in `state.memory.approvals[<tool>]`. The token must
+   carry the same `checkpoint_generation`, the answer's `arguments_hash` and `policy_hash`, and the
+   permit's subject, audience and nonce ([POLICY.md](POLICY.md#approval-tokens)).
+3. Re-sign the envelope and send it.
+
+Today the resumed run asks the provider again, and the token's `arguments_hash` must match what the
+provider proposes then. [APPROVAL_ROUND_TRIP.md](APPROVAL_ROUND_TRIP.md) replaces this with a replay
+of the recorded call.
+
 ## Authentication
 
 Set `PORTMARK_A2A_TOKEN` or pass `--a2a-token` to require:

@@ -6,6 +6,14 @@ All notable changes to Portmark are recorded here. Versions follow [semantic ver
 
 ### Changed
 
+- **A paused task is `input-required` and tells the client how to resume it.** A task waiting for an
+  approval or for input now maps to A2A state `input-required` (it was `working`), and its artifact
+  carries `checkpoint_generation`. A resume must assert that number, and an approval token is bound to
+  it, but an A2A client never saw the checkpoint, so it could not finish an approval without guessing.
+  The arguments still stay on the host; the answer carries their hash only. First step of
+  `APPROVAL_ROUND_TRIP.md`. **Migration:** a client that polled for `working` must accept
+  `input-required`.
+
 - **A policy refusal after admission is a rejected task, not a server error.** When the host refuses a
   well-formed provider decision (a tool the permit does not grant, arguments outside the grant's
   constraints, a spend budget that would be exceeded), A2A now answers HTTP 200 with the task in state
