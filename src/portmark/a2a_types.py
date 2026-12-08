@@ -129,6 +129,11 @@ def task_from_run_result(result: Any) -> dict[str, Any]:
     receipt = getattr(result, "migration_receipt", None)
     if receipt is not None:
         artifact["migration_receipt"] = receipt
+    # APPROVAL_ROUND_TRIP.md D2: a paused task is resumed by a new envelope that must assert the stored
+    # checkpoint generation (the save's compare-and-set), and an approval token is bound to it. Over A2A
+    # the client never sees the checkpoint, so the answer carries that one number. Only for a paused task.
+    if result.status == "awaiting_input":
+        artifact["checkpoint_generation"] = int(result.checkpoint["checkpoint_generation"])
     return {
         "id": result.task_id,
         "status": {"state": _task_state(result.status)},
@@ -214,4 +219,7 @@ def _valid_request_id(value: Any) -> str | int | None:
 
 
 def _task_state(status: str) -> str:
-    return {"completed": "completed", "migrated": "completed", "failed": "failed"}.get(status, "working")
+    # A paused task (an approval, or an agent asking for input) waits on the client: A2A `input-required`.
+    return {
+        "completed": "completed", "migrated": "completed", "failed": "failed", "awaiting_input": "input-required",
+    }.get(status, "working")
